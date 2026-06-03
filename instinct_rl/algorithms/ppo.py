@@ -28,12 +28,14 @@
 #
 # Copyright (c) 2021 ETH Zurich, Nikita Rudin
 from collections import defaultdict
+from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.optim as optim
 
+from instinct_rl.extensions import Symmetry, resolve_symmetry_config
 from instinct_rl.modules import ActorCritic
 from instinct_rl.storage import RolloutStorage
 from instinct_rl.utils.utils import get_subobs_size
@@ -62,6 +64,8 @@ class PPO:
         desired_kl=0.01,
         auxiliary_reward_per_env_reward_coefs: list[float] = list(),
         device="cpu",
+        # Symmetry parameters
+        symmetry_cfg: dict | None = None,
         **kwargs,
     ):
         """
@@ -82,12 +86,13 @@ class PPO:
             if len(auxiliary_reward_per_env_reward_coefs) > 0
             else 1.0
         )
+
         # PPO components
         self.actor_critic = actor_critic
         self.actor_critic.to(self.device)
         self.storage = None  # initialized later
         self.optimizer = getattr(optim, optimizer_class_name)(self.actor_critic.parameters(), lr=learning_rate)
-
+        
         # PPO parameters
         self.clip_param = clip_param
         self.num_learning_epochs = num_learning_epochs
@@ -109,6 +114,13 @@ class PPO:
 
         # algorithm status
         self.current_learning_iteration = 0
+
+        # Symmetry extension
+        # not support recurrent
+        if symmetry_cfg is not None and self.actor_critic.is_recurrent:
+            raise ValueError("Symmetry augmentation is not supported for recurrent policies.")
+        self.symmetry = Symmetry(**symmetry_cfg) if symmetry_cfg else None
+        
 
     def init_storage(self, num_envs, num_transitions_per_env, obs_format, num_actions, num_rewards=1):
         """
@@ -193,13 +205,66 @@ class PPO:
         else:
             generator = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
         for minibatch in generator:
-            losses, _, stats = self.compute_losses(minibatch)
+            original_batch_size = minibatch.obs.shape[0]
+
+            # Symmetry data augmentation: append mirrored observations / actions to the mini-batch.
+            # We use a mutable SimpleNamespace adapter so that Symmetry.augment_batch can modify
+            # the tensors in place, then rebuild the (immutable) MiniBatch namedtuple from the result.
+            if self.symmetry is not None:
+                # Check whether critic_obs shares storage with obs before augmentation
+                critic_obs_same_as_obs = (
+                    minibatch.critic_obs is not None
+                    and minibatch.critic_obs.data_ptr() == minibatch.obs.data_ptr()
+                )
+                symm_batch = SimpleNamespace(
+                    observations=minibatch.obs,
+                    actions=minibatch.actions,
+                    old_actions_log_prob=minibatch.old_actions_log_prob,
+                    values=minibatch.values,
+                    advantages=minibatch.advantages,
+                    returns=minibatch.returns,
+                )
+                self.symmetry.augment_batch(symm_batch, original_batch_size)
+                # Rebuild MiniBatch with augmented tensors
+                minibatch = minibatch._replace(
+                    obs=symm_batch.observations,
+                    actions=symm_batch.actions,
+                    old_actions_log_prob=symm_batch.old_actions_log_prob,
+                    values=symm_batch.values,
+                    advantages=symm_batch.advantages,
+                    returns=symm_batch.returns,
+                )
+                # Mirror critic_obs to match augmented obs / actions
+                if minibatch.critic_obs is not None:
+                    if critic_obs_same_as_obs:
+                        minibatch = minibatch._replace(critic_obs=symm_batch.observations)
+                    else:
+                        mirrored_critic_obs, _ = self.symmetry.data_augmentation_func(
+                            env=self.symmetry.env, obs=minibatch.critic_obs, actions=None
+                        )
+                        minibatch = minibatch._replace(critic_obs=mirrored_critic_obs)
+
+            losses, _, stats = self.compute_losses(
+                minibatch,
+                original_batch_size=original_batch_size if self.symmetry is not None else None,
+            )
 
             loss = 0.0
             for k, v in losses.items():
+                # Skip symmetry_loss here — it is handled separately below
+                if k == "symmetry_loss":
+                    continue
                 loss += getattr(self, k + "_coef", 1.0) * v
                 mean_losses[k] = mean_losses[k] + v.detach()
             mean_losses["total_loss"] = mean_losses["total_loss"] + loss.detach()
+
+            # Symmetry mirror loss (computed after the actor forward pass so the distribution is up to date)
+            if self.symmetry is not None:
+                sym_loss = self.symmetry.compute_loss(self.actor_critic, symm_batch, original_batch_size)
+                if self.symmetry.use_mirror_loss:
+                    loss = loss + self.symmetry.mirror_loss_coeff * sym_loss
+                mean_losses["symmetry_loss"] = mean_losses["symmetry_loss"] + sym_loss.detach()
+
             for k, v in stats.items():
                 average_stats[k] = average_stats[k] + v.detach()
 
@@ -217,7 +282,7 @@ class PPO:
 
         return mean_losses, average_stats
 
-    def compute_losses(self, minibatch):
+    def compute_losses(self, minibatch, original_batch_size=None):
         actor_hidden_states = minibatch.hidden_states.actor if self.actor_critic.is_recurrent else None
         self.actor_critic.act(minibatch.obs, masks=minibatch.masks, hidden_states=actor_hidden_states)
         actions_log_prob_batch = self.actor_critic.get_actions_log_prob(minibatch.actions)
@@ -232,13 +297,29 @@ class PPO:
         except:
             entropy_batch = None
 
+        # When symmetry data augmentation is active, slice distribution-dependent tensors
+        # to only the original samples for KL divergence and entropy computation.
+        # The surrogate and value losses still use the full (augmented) batch.
+        if original_batch_size is not None:
+            mu_for_kl = mu_batch[:original_batch_size]
+            sigma_for_kl = sigma_batch[:original_batch_size]
+            old_mu_for_kl = minibatch.old_mu[:original_batch_size]
+            old_sigma_for_kl = minibatch.old_sigma[:original_batch_size]
+            entropy_for_loss = entropy_batch[:original_batch_size] if entropy_batch is not None else None
+        else:
+            mu_for_kl = mu_batch
+            sigma_for_kl = sigma_batch
+            old_mu_for_kl = minibatch.old_mu
+            old_sigma_for_kl = minibatch.old_sigma
+            entropy_for_loss = entropy_batch
+
         # KL
         if self.desired_kl != None and self.schedule == "adaptive":
             with torch.inference_mode():
                 kl = torch.sum(
-                    torch.log(sigma_batch / minibatch.old_sigma + 1.0e-5)
-                    + (torch.square(minibatch.old_sigma) + torch.square(minibatch.old_mu - mu_batch))
-                    / (2.0 * torch.square(sigma_batch))
+                    torch.log(sigma_for_kl / old_sigma_for_kl + 1.0e-5)
+                    + (torch.square(old_sigma_for_kl) + torch.square(old_mu_for_kl - mu_for_kl))
+                    / (2.0 * torch.square(sigma_for_kl))
                     - 0.5,
                     axis=-1,
                 )
@@ -292,8 +373,8 @@ class PPO:
             surrogate_loss=surrogate_loss,
             value_loss=value_loss.mean(),
         )
-        if entropy_batch is not None:
-            return_["entropy"] = -entropy_batch.mean()
+        if entropy_for_loss is not None:
+            return_["entropy"] = -entropy_for_loss.mean()
 
         inter_vars = dict(
             ratio=ratio,
